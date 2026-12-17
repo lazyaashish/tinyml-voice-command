@@ -2,20 +2,19 @@
  * ==============================================================================
  * ESP32 Autonomous Real-Time Keyword Spotting (KWS) Firmware
  * ==============================================================================
- * 
- * Hardware Target: Classic ESP32 DevKit (Xtensa Dual-Core 160-240 MHz)
+ *
+ * Hardware Target: Classic ESP32 DevKit (Xtensa Dual-Core 240 MHz)
  * Microphone:      INMP441 Digital I2S MEMS Microphone
  * Display:         0.96-inch 128x64 SSD1306 I2C OLED Display
  * Model:           Ext_Mel40_StridedStem_W76 (12 Classes, 95.0% Accuracy)
- * 
- * 100% Autonomous Standalone Execution:
- * Zero computer/laptop dependency after flashing. Powered via USB adapter,
- * battery, or external 5V. Real-time continuous sliding window streaming:
- * - Instant single-utterance recognition (no need to repeat 3-4 times).
- * - True idle in silence (0.1% CPU, zero false inferences).
- * - Seamless 1.0s chronological ring buffer (zero ghost audio fragments).
- * - Fast on-chip forward inference (~3.5 ms on ESP32 @ 240 MHz).
- * 
+ *
+ * Low-Latency Dual-Core Architecture:
+ * - Core 0 (Priority 3): Continuous I2S DMA audio capture (exact 20ms / 320-sample
+ *   Mel hops, 160ms DMA FIFO -> zero dropped audio frames).
+ * - Core 0 + Core 1: Parallel ESP-DSP 512-pt Real FFT + HWC 2x4 Register-Blocked
+ *   W76 CNN Inference + Incremental Sliding Mel Cache (~10-20ms latency).
+ * - Non-blocking LED & OLED state machine (never stalls speech detection).
+ *
  * Hardware Pinout Configuration:
  *   [INMP441 Microphone]
  *     - VDD       -> ESP32 3.3V (Do NOT connect to 5V)
@@ -24,17 +23,17 @@
  *     - WS/LRCLK  -> ESP32 GPIO 25  (I2S Word Select / Left-Right Clock)
  *     - SD/DATA   -> ESP32 GPIO 33  (I2S Serial Data Out)
  *     - L/R       -> ESP32 GND      (Crucial: ties mic to Left Channel)
- * 
+ *
  *   [SSD1306 128x64 I2C OLED]
  *     - VCC       -> ESP32 3.3V
  *     - GND       -> ESP32 GND
  *     - SCL       -> ESP32 GPIO 22  (I2C Clock)
  *     - SDA       -> ESP32 GPIO 21  (I2C Data)
- * 
+ *
  *   [Actuator Outputs]
  *     - STATUS LED  -> ESP32 GPIO 2 (Built-in Blue LED)
  *     - RELAY / MOT -> ESP32 GPIO 4 (External Motor/Relay Trigger)
- * 
+ *
  * ==============================================================================
  */
 
@@ -44,8 +43,11 @@
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
 #include <math.h>
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "freertos/semphr.h"
 
-// Include auto-generated model metadata and standalone neural inference engine
+// Include auto-generated model metadata and dual-core neural inference engine
 #if __has_include("w76_engine.h")
   #include "model_config.h"
   #include "w76_engine.h"
@@ -78,61 +80,113 @@
 // ==============================================================================
 // 2. DETECTION & TIMING TUNING
 // ==============================================================================
-#define DETECTION_THRESHOLD 0.65f   // Minimum neural probability (65% for actionable keywords)
-#define DEBOUNCE_COOLDOWN_MS 1000   // 1.0s cooldown between consecutive keyword triggers
-#define OLED_DISPLAY_HOLD_MS 2000   // Auto-revert OLED to LISTENING after 2 seconds
+#define DETECTION_THRESHOLD  0.65f   // Minimum neural probability (65% for actionable keywords)
+#define DEBOUNCE_COOLDOWN_MS 1000    // 1.0s cooldown between consecutive keyword triggers
+#define OLED_DISPLAY_HOLD_MS 2000    // Auto-revert OLED to LISTENING after 2 seconds
 
 // State tracking for auto-reverting OLED
-unsigned long last_trigger_time = 0;
-unsigned long detection_display_start = 0;
-bool showing_detection_on_oled = false;
+static unsigned long last_trigger_time = 0;
+static unsigned long detection_display_start = 0;
+static bool showing_detection_on_oled = false;
 
-// DC offset blocking filter state
-float dc_filter_prev_in = 0.0f;
-float dc_filter_prev_out = 0.0f;
+// Non-blocking status LED blink state machine
+static int g_led_toggles_remaining = 0;
+static uint32_t g_led_toggle_interval_ms = 60;
+static unsigned long g_led_next_toggle_ms = 0;
+static int g_led_current_level = LOW;
+static int g_led_rest_level = LOW;
 
 // ==============================================================================
-// 3. CONTINUOUS SLIDING RING BUFFER & REAL-TIME STREAMING VAD
+// 3. EXACT-FRAME AUDIO RING BUFFER & DEDICATED CORE-0 STREAMING VAD
 // ==============================================================================
-#define DMA_BUFFER_SAMPLES      256
-#define RING_BUFFER_SAMPLES     16000  // Exactly 1.0 second @ 16 kHz (32 KB in INT16)
-#define INFERENCE_HOP_SAMPLES   2400   // Run inference every 150 ms of active speech
+// Exact 320 samples = 20.0 ms = 1 Mel frame hop (eliminates fractional frame drift)
+#define DMA_BUFFER_SAMPLES      320
+#define DMA_BUFFER_COUNT        8      // 8 * 20ms = 160 ms DMA FIFO headroom
+#define RING_BUFFER_SAMPLES     16000  // Exact 1.0 second @ 16 kHz (50 x 320-sample frames)
+#define INFERENCE_HOP_SAMPLES   960    // Evaluate every 60 ms (3 Mel frames) during active speech
+#define HANGOVER_CHUNKS         15     // 15 * 20 ms = 300 ms trailing window alignment
 
 // INMP441 sends 24-bit audio inside 32-bit I2S slots
-int32_t dma_read_buffer[DMA_BUFFER_SAMPLES];
+static int32_t dma_read_buffer[DMA_BUFFER_SAMPLES];
 
 // Continuous circular ring buffer (16,000 samples @ 16-bit PCM: 32 KB)
-int16_t audio_ring_buffer[RING_BUFFER_SAMPLES];
-int ring_buffer_write_idx = 0;
+static int16_t audio_ring_buffer[RING_BUFFER_SAMPLES];
+static int16_t clean_chunk_s16[DMA_BUFFER_SAMPLES];
+static int ring_buffer_write_idx = 0;
+static volatile uint32_t g_total_dma_frames = 0;
+static uint32_t s_last_infer_frame_id = 0;
 
 // Aligned 1.0s inference buffer passed to W76 neural engine (32 KB)
-int16_t inference_audio_window[RING_BUFFER_SAMPLES];
+static int16_t inference_audio_window[RING_BUFFER_SAMPLES];
 
-// Streaming VAD state tracking
-float ambient_noise_floor = 20.0f;
-int voice_consecutive_chunks = 0;
-int silence_consecutive_chunks = 0;
-int speech_samples_accumulated = 0;
-#define HANGOVER_CHUNKS 18   // ~288 ms of trailing audio after voice ends to let word center in window
+// Thread-safe FreeRTOS synchronization between Core 0 audio task and Core 1 loop
+static SemaphoreHandle_t s_ring_mutex = nullptr;
+static TaskHandle_t s_audio_task_handle = nullptr;
+static TaskHandle_t s_main_loop_task = nullptr;
 
-// Copies the exact continuous, chronological 1.0-second slice from the circular buffer
-void copyLatest1SecondAudio(int16_t* dest) {
-    int first_chunk_len = RING_BUFFER_SAMPLES - ring_buffer_write_idx;
-    memcpy(dest, &audio_ring_buffer[ring_buffer_write_idx], first_chunk_len * sizeof(int16_t));
-    if (ring_buffer_write_idx > 0) {
-        memcpy(&dest[first_chunk_len], &audio_ring_buffer[0], ring_buffer_write_idx * sizeof(int16_t));
+// Streaming VAD & telemetry shared state
+static float dc_filter_prev_in = 0.0f;
+static float dc_filter_prev_out = 0.0f;
+static float ambient_noise_floor = 0.0f;
+static uint32_t s_vad_calib_chunks = 0;
+static uint32_t s_continuous_active_chunks = 0;
+static volatile int voice_consecutive_chunks = 0;
+static volatile int silence_consecutive_chunks = 0;
+static volatile int speech_samples_accumulated = 0;
+static volatile float g_latest_chunk_rms = 0.0f;
+static volatile float g_latest_chunk_peak = 0.0f;
+static volatile bool g_infer_pending = false;
+
+// Copies the exact continuous, chronological 1.0-second slice + frame index atomically
+uint32_t copyLatest1SecondAudio(int16_t* dest) {
+    uint32_t snap_frame = 0;
+    if (s_ring_mutex) xSemaphoreTake(s_ring_mutex, portMAX_DELAY);
+
+    int w_idx = ring_buffer_write_idx;
+    snap_frame = g_total_dma_frames;
+    int first_chunk_len = RING_BUFFER_SAMPLES - w_idx;
+    memcpy(dest, &audio_ring_buffer[w_idx], first_chunk_len * sizeof(int16_t));
+    if (w_idx > 0) {
+        memcpy(&dest[first_chunk_len], &audio_ring_buffer[0], w_idx * sizeof(int16_t));
     }
+
+    if (s_ring_mutex) xSemaphoreGive(s_ring_mutex);
+    return snap_frame;
 }
 
 // ==============================================================================
-// 4. OLED DISPLAY UI MODULE
+// 4. OLED DISPLAY UI MODULE & NON-BLOCKING LED CONTROLLER
 // ==============================================================================
 Adafruit_SSD1306 oled(OLED_SCREEN_WIDTH, OLED_SCREEN_HEIGHT, &Wire, OLED_RESET_PIN);
 bool oled_available = false;
 
+void startNonBlockingBlink(int blinks, uint32_t half_period_ms, int rest_level) {
+    g_led_rest_level = rest_level;
+    g_led_toggle_interval_ms = half_period_ms;
+    g_led_toggles_remaining = blinks * 2;
+    g_led_current_level = HIGH;
+    digitalWrite(PIN_STATUS_LED, HIGH);
+    g_led_next_toggle_ms = millis() + half_period_ms;
+    if (g_led_toggles_remaining > 0) {
+        g_led_toggles_remaining--;
+    }
+}
+
+void updateNonBlockingLED() {
+    if (g_led_toggles_remaining > 0 && (long)(millis() - g_led_next_toggle_ms) >= 0) {
+        g_led_current_level = (g_led_current_level == HIGH) ? LOW : HIGH;
+        digitalWrite(PIN_STATUS_LED, g_led_current_level);
+        g_led_toggles_remaining--;
+        g_led_next_toggle_ms = millis() + g_led_toggle_interval_ms;
+        if (g_led_toggles_remaining == 0) {
+            digitalWrite(PIN_STATUS_LED, g_led_rest_level);
+        }
+    }
+}
+
 bool setupOLED() {
     Wire.begin(OLED_SDA_PIN, OLED_SCL_PIN);
-    Wire.setClock(400000); // 400 kHz Fast I2C for smooth live VU meter
+    Wire.setClock(400000); // Fast 400 kHz I2C
     if (!oled.begin(SSD1306_SWITCHCAPVCC, OLED_I2C_ADDRESS)) {
         if (!oled.begin(SSD1306_SWITCHCAPVCC, 0x3D)) {
             Serial.println("[WARN] SSD1306 OLED not found at 0x3C or 0x3D. Running headless.");
@@ -156,9 +210,9 @@ void oledShowBoot() {
     oled.println("ESP32 TinyML KWS");
     oled.drawLine(6, 17, 122, 17, SSD1306_WHITE);
     oled.setCursor(8, 22);
-    oled.println("Model: W76 12-Class");
+    oled.println("Model: W76 DualCore");
     oled.setCursor(8, 34);
-    oled.println("Accuracy: 95.0% INT8");
+    oled.println("Accuracy: 95.0% FP32");
     oled.setCursor(8, 48);
     oled.println("Status: READY...");
     oled.display();
@@ -172,7 +226,7 @@ void oledShowListening(float rms = 0.0f, bool is_voice = false) {
     oled.setTextSize(1);
     oled.println("KWS: W76 (12-Class)");
     oled.drawLine(4, 15, 124, 15, SSD1306_WHITE);
-    
+
     if (is_voice) {
         oled.setCursor(14, 22);
         oled.setTextSize(2);
@@ -182,7 +236,7 @@ void oledShowListening(float rms = 0.0f, bool is_voice = false) {
         oled.setTextSize(2);
         oled.println("LISTENING");
     }
-    
+
     // Live Real-Time Audio Level VU Meter
     oled.drawRect(8, 46, 112, 12, SSD1306_WHITE);
     int bar_w = (int)((rms / 300.0f) * 108.0f);
@@ -227,56 +281,164 @@ void oledShowError(const char* title, const char* msg) {
 }
 
 // ==============================================================================
-// 5. ACTION DISPATCHER & HARDWARE ACTUATION
+// 5. ACTION DISPATCHER & HARDWARE ACTUATION (NON-BLOCKING)
 // ==============================================================================
 void onKeywordDetected(const char* keyword, float confidence, uint32_t latency_us) {
     showing_detection_on_oled = true;
     detection_display_start = millis();
 
     Serial.printf("\n========================================================\n");
-    Serial.printf(">>> [KEYWORD DETECTED]: %-8s (%.1f%%) | Latency: %.2f ms <<<\n", 
+    Serial.printf(">>> [KEYWORD DETECTED]: %-8s (%.1f%%) | Latency: %.2f ms <<<\n",
                   keyword, confidence * 100.0f, latency_us / 1000.0f);
     Serial.printf("========================================================\n");
 
     // Update OLED status display
     oledShowDetection(keyword, confidence, latency_us);
 
-    // Hardware actions based on vocabulary
+    // Non-blocking hardware actions based on vocabulary
     if (strcmp(keyword, "GO") == 0 || strcmp(keyword, "ON") == 0) {
+        g_led_toggles_remaining = 0;
+        g_led_rest_level = HIGH;
         digitalWrite(PIN_STATUS_LED, HIGH);
         digitalWrite(PIN_RELAY_OUTPUT, HIGH);
         Serial.println("  -> Action: MOTOR ACTIVATED / RELAY ON / LED HIGH");
-    } 
+    }
     else if (strcmp(keyword, "STOP") == 0 || strcmp(keyword, "OFF") == 0) {
+        g_led_toggles_remaining = 0;
+        g_led_rest_level = LOW;
         digitalWrite(PIN_STATUS_LED, LOW);
         digitalWrite(PIN_RELAY_OUTPUT, LOW);
         Serial.println("  -> Action: MOTOR HALTED / RELAY OFF / LED LOW");
-    } 
+    }
     else if (strcmp(keyword, "LEFT") == 0) {
-        for (int i = 0; i < 2; i++) {
-            digitalWrite(PIN_STATUS_LED, HIGH); delay(70);
-            digitalWrite(PIN_STATUS_LED, LOW);  delay(70);
-        }
+        startNonBlockingBlink(2, 65, digitalRead(PIN_RELAY_OUTPUT));
         Serial.println("  -> Action: STEERING LEFT (2x Blink)");
-    } 
+    }
     else if (strcmp(keyword, "RIGHT") == 0) {
-        for (int i = 0; i < 4; i++) {
-            digitalWrite(PIN_STATUS_LED, HIGH); delay(50);
-            digitalWrite(PIN_STATUS_LED, LOW);  delay(50);
-        }
+        startNonBlockingBlink(4, 45, digitalRead(PIN_RELAY_OUTPUT));
         Serial.println("  -> Action: STEERING RIGHT (4x Blink)");
     }
     else {
-        // Generic acknowledgment for extended commands (YES, NO, UP, DOWN, etc.)
-        digitalWrite(PIN_STATUS_LED, HIGH); delay(150);
-        digitalWrite(PIN_STATUS_LED, LOW);
+        startNonBlockingBlink(1, 120, digitalRead(PIN_RELAY_OUTPUT));
         Serial.printf("  -> Action: COMMAND ACKNOWLEDGED (%s)\n", keyword);
     }
 }
 
 // ==============================================================================
-// 6. INMP441 I2S MICROPHONE DRIVER INITIALIZATION
+// 6. INMP441 I2S MICROPHONE DRIVER & CORE-0 CAPTURE TASK
 // ==============================================================================
+void audioCaptureTask(void* arg) {
+    (void)arg;
+    for (;;) {
+        size_t bytes_read = 0;
+        esp_err_t res = i2s_read(I2S_PORT, dma_read_buffer, sizeof(dma_read_buffer), &bytes_read, portMAX_DELAY);
+
+        if (res == ESP_OK && bytes_read > 0) {
+            int samples_read = bytes_read / sizeof(int32_t);
+            if (samples_read > DMA_BUFFER_SAMPLES) samples_read = DMA_BUFFER_SAMPLES;
+
+            float chunk_sum_sq = 0.0f;
+            float chunk_max_val = 0.0f;
+
+            for (int i = 0; i < samples_read; i++) {
+                float raw_val = (float)(dma_read_buffer[i] >> 14);
+                // IIR high-pass filter: removes INMP441 hardware DC bias
+                float clean_val = raw_val - dc_filter_prev_in + 0.995f * dc_filter_prev_out;
+                dc_filter_prev_in = raw_val;
+                dc_filter_prev_out = clean_val;
+
+                clean_chunk_s16[i] = (int16_t)fmaxf(-32768.0f, fminf(32767.0f, clean_val));
+                chunk_sum_sq += clean_val * clean_val;
+                float av = fabsf(clean_val);
+                if (av > chunk_max_val) chunk_max_val = av;
+            }
+
+            // Atomically commit 20ms frame chunk to circular ring buffer
+            if (s_ring_mutex) xSemaphoreTake(s_ring_mutex, portMAX_DELAY);
+            int tail = RING_BUFFER_SAMPLES - ring_buffer_write_idx;
+            if (samples_read <= tail) {
+                memcpy(&audio_ring_buffer[ring_buffer_write_idx], clean_chunk_s16, samples_read * sizeof(int16_t));
+            } else {
+                memcpy(&audio_ring_buffer[ring_buffer_write_idx], clean_chunk_s16, tail * sizeof(int16_t));
+                memcpy(&audio_ring_buffer[0], &clean_chunk_s16[tail], (samples_read - tail) * sizeof(int16_t));
+            }
+            ring_buffer_write_idx = (ring_buffer_write_idx + samples_read) % RING_BUFFER_SAMPLES;
+            if (samples_read == DMA_BUFFER_SAMPLES) {
+                g_total_dma_frames++;
+            } else {
+                // Force full refresh if partial read ever occurred
+                g_total_dma_frames += 50;
+            }
+            if (s_ring_mutex) xSemaphoreGive(s_ring_mutex);
+
+            // Real-time RMS energy & self-calibrating adaptive room noise floor
+            float chunk_rms = sqrtf(chunk_sum_sq / (float)samples_read);
+            g_latest_chunk_rms = chunk_rms;
+            g_latest_chunk_peak = chunk_max_val;
+
+            // Skip initial 200ms I2S DC filter settling (first 10 chunks), then calibrate mean baseline over 400ms
+            s_vad_calib_chunks++;
+            if (s_vad_calib_chunks <= 10) {
+                continue;
+            }
+            if (s_vad_calib_chunks <= 30) {
+                ambient_noise_floor += chunk_rms * (1.0f / 20.0f);
+                continue;
+            }
+
+            float speech_threshold = fmaxf(120.0f, ambient_noise_floor * 2.3f);
+            bool is_speech = (chunk_rms >= speech_threshold);
+
+            if (!is_speech) {
+                // Smoothly track all non-speech chunks (no dead zone)
+                if (chunk_rms <= ambient_noise_floor) {
+                    ambient_noise_floor = ambient_noise_floor * 0.92f + chunk_rms * 0.08f;
+                } else {
+                    ambient_noise_floor = ambient_noise_floor * 0.96f + chunk_rms * 0.04f;
+                }
+            } else if (s_continuous_active_chunks > 100) {
+                // Auto re-calibrate within ~2s if ambient background noise shifts upward
+                ambient_noise_floor = ambient_noise_floor * 0.94f + chunk_rms * 0.06f;
+            }
+            ambient_noise_floor = fmaxf(15.0f, fminf(3500.0f, ambient_noise_floor));
+
+            bool should_trigger = false;
+            if (is_speech) {
+                voice_consecutive_chunks++;
+                s_continuous_active_chunks++;
+                silence_consecutive_chunks = 0;
+                speech_samples_accumulated += samples_read;
+
+                // Require >= 2 consecutive chunks (40ms) to ignore single-sample electrical pops
+                if (voice_consecutive_chunks >= 2 && speech_samples_accumulated >= INFERENCE_HOP_SAMPLES) {
+                    speech_samples_accumulated = 0;
+                    should_trigger = true;
+                }
+            } else {
+                s_continuous_active_chunks = 0;
+                silence_consecutive_chunks++;
+                if (voice_consecutive_chunks >= 2 && silence_consecutive_chunks <= HANGOVER_CHUNKS) {
+                    speech_samples_accumulated += samples_read;
+                    if (speech_samples_accumulated >= INFERENCE_HOP_SAMPLES) {
+                        speech_samples_accumulated = 0;
+                        should_trigger = true;
+                    }
+                } else if (silence_consecutive_chunks > HANGOVER_CHUNKS) {
+                    voice_consecutive_chunks = 0;
+                    speech_samples_accumulated = 0;
+                }
+            }
+
+            if (should_trigger) {
+                g_infer_pending = true;
+                if (s_main_loop_task) {
+                    xTaskNotifyGive(s_main_loop_task);
+                }
+            }
+        }
+    }
+}
+
 bool setupI2SMicrophone() {
     i2s_config_t i2s_config = {
         .mode = (i2s_mode_t)(I2S_MODE_MASTER | I2S_MODE_RX),
@@ -285,7 +447,7 @@ bool setupI2SMicrophone() {
         .channel_format = I2S_CHANNEL_FMT_ONLY_LEFT,   // L/R pin tied to GND selects Left
         .communication_format = I2S_COMM_FORMAT_STAND_I2S,
         .intr_alloc_flags = ESP_INTR_FLAG_LEVEL1,
-        .dma_buf_count = 4,
+        .dma_buf_count = DMA_BUFFER_COUNT,
         .dma_buf_len = DMA_BUFFER_SAMPLES,
         .use_apll = false,
         .tx_desc_auto_clear = false,
@@ -314,7 +476,18 @@ bool setupI2SMicrophone() {
     }
 
     i2s_zero_dma_buffer(I2S_PORT);
-    Serial.printf("[OK] INMP441 Microphone Initialized on SCK=26, WS=25, SD=33 (16 kHz, 32-bit slot)\n");
+    s_ring_mutex = xSemaphoreCreateMutex();
+    xTaskCreatePinnedToCore(
+        audioCaptureTask,
+        "kws_audio_c0",
+        4096,
+        nullptr,
+        3, // Highest app priority on Core 0 so DMA never drops a sample
+        &s_audio_task_handle,
+        0
+    );
+
+    Serial.printf("[OK] INMP441 Microphone Initialized on SCK=26, WS=25, SD=33 (16 kHz, Core-0 DMA Task)\n");
     return true;
 }
 
@@ -322,50 +495,73 @@ bool setupI2SMicrophone() {
 // 7. REAL HARDWARE BENCHMARK & TIMING INSTRUMENTATION
 // ==============================================================================
 void runTestInferenceBenchmark() {
-    Serial.println("\n[TEST C] Running W76 Forward Inference Benchmark on ESP32...");
+    Serial.println("\n[TEST C] Running W76 Dual-Core Inference Benchmark on ESP32...");
 
-    // Create synthetic test audio
     for (int i = 0; i < RING_BUFFER_SAMPLES; i++) {
         inference_audio_window[i] = (int16_t)(sinf(2.0f * 3.14159f * 440.0f * (float)i / 16000.0f) * 1500.0f);
     }
 
+    // 1. Cold full 49-frame benchmark
     uint32_t t_feat_start = micros();
     w76_extract_features(inference_audio_window);
-    uint32_t feat_us = micros() - t_feat_start;
+    uint32_t feat_cold_us = micros() - t_feat_start;
 
     uint32_t t_infer_start = micros();
     float probs[12];
     float logits[12];
     int cls = w76_forward(probs, logits);
     uint32_t infer_us = micros() - t_infer_start;
-    uint32_t total_us = feat_us + infer_us;
+    uint32_t total_cold_us = feat_cold_us + infer_us;
+
+    // 2. Streaming incremental 3-frame (60ms hop) benchmark
+    uint32_t t_stream_feat_start = micros();
+    w76_extract_features_streaming(inference_audio_window, 3);
+    uint32_t feat_stream_us = micros() - t_stream_feat_start;
+
+    uint32_t t_stream_nn_start = micros();
+    cls = w76_forward(probs, logits);
+    uint32_t stream_nn_us = micros() - t_stream_nn_start;
+    uint32_t total_stream_us = feat_stream_us + stream_nn_us;
+
+    // Force next live mic hop to rebuild full 49 frames cleanly
+    s_last_infer_frame_id = 0;
 
     Serial.println("\n========================================================");
     Serial.println("  PHYSICAL ESP32 HARDWARE MEASUREMENTS (LIVE TIMING)");
     Serial.println("========================================================");
     Serial.printf("  Target Microcontroller : Classic ESP32 DevKit (Dual-Core Xtensa LX6)\n");
     Serial.printf("  Actual CPU Frequency   : %u MHz [PHYSICAL ESP32 MEASUREMENT]\n", ESP.getCpuFreqMHz());
-    Serial.printf("  Free Heap Memory       : %u bytes (%u KB) [PHYSICAL ESP32 MEASUREMENT]\n", 
+    Serial.printf("  Free Heap Memory       : %u bytes (%u KB) [PHYSICAL ESP32 MEASUREMENT]\n",
                   ESP.getFreeHeap(), ESP.getFreeHeap() / 1024);
-    Serial.printf("  Minimum Free Heap      : %u bytes (%u KB) [PHYSICAL ESP32 MEASUREMENT]\n", 
+    Serial.printf("  Minimum Free Heap      : %u bytes (%u KB) [PHYSICAL ESP32 MEASUREMENT]\n",
                   ESP.getMinFreeHeap(), ESP.getMinFreeHeap() / 1024);
-    Serial.printf("  Flash Chip Size        : %u bytes (%u MB) [PHYSICAL ESP32 MEASUREMENT]\n", 
+    Serial.printf("  Flash Chip Size        : %u bytes (%u MB) [PHYSICAL ESP32 MEASUREMENT]\n",
                   ESP.getFlashChipSize(), ESP.getFlashChipSize() / (1024 * 1024));
-    Serial.printf("  Model Architecture     : %s\n", KWS_MODEL_NAME);
+    Serial.printf("  Model Architecture     : %s (Dual-Core + ESP-DSP)\n", KWS_MODEL_NAME);
     Serial.printf("  Total Parameters       : %d (12 classes)\n", KWS_TOTAL_PARAMETERS);
     Serial.println("--------------------------------------------------------");
-    Serial.printf("  Feature Extraction     : %.2f ms (%u us) [PHYSICAL ESP32 MEASUREMENT]\n", 
-                  feat_us / 1000.0f, feat_us);
-    Serial.printf("  W76 Neural Inference   : %.2f ms (%u us) [PHYSICAL ESP32 MEASUREMENT]\n", 
+    Serial.printf("  Cold Feat (49 frames)  : %.2f ms (%u us) [PHYSICAL ESP32 MEASUREMENT]\n",
+                  feat_cold_us / 1000.0f, feat_cold_us);
+    Serial.printf("  Stream Feat (3 frames) : %.2f ms (%u us) [PHYSICAL ESP32 MEASUREMENT]\n",
+                  feat_stream_us / 1000.0f, feat_stream_us);
+    Serial.printf("  W76 Neural Inference   : %.2f ms (%u us) [PHYSICAL ESP32 MEASUREMENT]\n",
                   infer_us / 1000.0f, infer_us);
-    Serial.printf("  Total Execution Time   : %.2f ms (%u us) [PHYSICAL ESP32 MEASUREMENT]\n", 
-                  total_us / 1000.0f, total_us);
-    Serial.printf("  Real-Time Audio Frame  : 1000.00 ms (1.0 second sliding window)\n");
-    Serial.printf("  CPU Active Duty Cycle  : %.2f%% [PHYSICAL ESP32 MEASUREMENT]\n", 
-                  (total_us / 1000000.0f) * 100.0f);
+    Serial.printf("  Cold Total Latency     : %.2f ms (%u us) [PHYSICAL ESP32 MEASUREMENT]\n",
+                  total_cold_us / 1000.0f, total_cold_us);
+    Serial.printf("  Streaming Total Latency: %.2f ms (%u us) [PHYSICAL ESP32 MEASUREMENT]\n",
+                  total_stream_us / 1000.0f, total_stream_us);
+    Serial.printf("  NN Layer Breakdown     : Conv1=%.2fms StemDW=%.2fms StemPW=%.2fms Skip=%.2fms 4xBlkDW=%.2fms 4xBlkPW=%.2fms (PW_FlashCopy=%.2fms) Tail=%.2fms\n",
+                  g_w76_prof.conv1_us / 1000.0f, g_w76_prof.stem_dw_us / 1000.0f, g_w76_prof.stem_pw_us / 1000.0f,
+                  g_w76_prof.skip_us / 1000.0f, g_w76_prof.blk_dw_us / 1000.0f, g_w76_prof.blk_pw_us / 1000.0f,
+                  g_w76_prof.pw_copy_us / 1000.0f, g_w76_prof.tail_us / 1000.0f);
+    Serial.printf("  Calibrated Noise Floor : %.1f | Speech Threshold: %.1f\n",
+                  ambient_noise_floor, fmaxf(120.0f, ambient_noise_floor * 2.3f));
+    Serial.printf("  Real-Time Audio Frame  : 1000.00 ms (60ms sliding hop)\n");
     Serial.printf("  Benchmark Prediction   : %s (%.1f%%)\n", KWS_CLASS_LABELS[cls], probs[cls] * 100.0f);
+    Serial.printf("  Logits [0..5]          : %.3f, %.3f, %.3f, %.3f, %.3f, %.3f\n",
+                  logits[0], logits[1], logits[2], logits[3], logits[4], logits[5]);
     Serial.println("========================================================\n");
-    Serial.println("[PASS] W76 Inference Benchmark Completed.");
+    Serial.println("[PASS] W76 Dual-Core Inference Benchmark Completed.");
 }
 
 // ==============================================================================
@@ -402,79 +598,64 @@ void runTestMicrophone(int duration_seconds = 5) {
 
     unsigned long start_time = millis();
     while (millis() - start_time < (unsigned long)(duration_seconds * 1000)) {
-        size_t bytes_read = 0;
-        esp_err_t res = i2s_read(I2S_PORT, dma_read_buffer, sizeof(dma_read_buffer), &bytes_read, 50 / portTICK_PERIOD_MS);
+        float rms = g_latest_chunk_rms;
+        float max_val = g_latest_chunk_peak;
 
-        if (res == ESP_OK && bytes_read > 0) {
-            int samples = bytes_read / sizeof(int32_t);
-            float max_val = 0.0f;
-            float sum_sq = 0.0f;
+        int bars = (int)(rms / 300.0f);
+        if (bars > 30) bars = 30;
 
-            for (int i = 0; i < samples; i++) {
-                float raw = (float)(dma_read_buffer[i] >> 14);
-                float val = fabsf(raw - dc_filter_prev_in + 0.995f * dc_filter_prev_out);
-                sum_sq += val * val;
-                if (val > max_val) max_val = val;
-            }
-            float rms = sqrtf(sum_sq / (float)samples);
+        Serial.printf("  RMS: %6.1f | Peak: %6.1f | [", rms, max_val);
+        for (int b = 0; b < 30; b++) {
+            Serial.print(b < bars ? "#" : " ");
+        }
+        Serial.println("]");
 
-            int bars = (int)(rms / 300.0f);
-            if (bars > 30) bars = 30;
-
-            Serial.printf("  RMS: %6.1f | Peak: %6.1f | [", rms, max_val);
-            for (int b = 0; b < 30; b++) {
-                Serial.print(b < bars ? "#" : " ");
-            }
-            Serial.println("]");
-
-            if (oled_available) {
-                oled.clearDisplay();
-                oled.setCursor(8, 4);
-                oled.println("MIC VU METER");
-                oled.drawLine(4, 16, 124, 16, SSD1306_WHITE);
-                oled.setCursor(8, 22);
-                oled.printf("RMS:  %.0f\n", rms);
-                oled.setCursor(8, 34);
-                oled.printf("Peak: %.0f\n", max_val);
-                oled.drawRect(8, 48, 112, 12, SSD1306_WHITE);
-                int fill_w = (int)((rms / 4000.0f) * 108.0f);
-                if (fill_w > 108) fill_w = 108;
-                oled.fillRect(10, 50, fill_w, 8, SSD1306_WHITE);
-                oled.display();
-            }
+        if (oled_available) {
+            oled.clearDisplay();
+            oled.setCursor(8, 4);
+            oled.println("MIC VU METER");
+            oled.drawLine(4, 16, 124, 16, SSD1306_WHITE);
+            oled.setCursor(8, 22);
+            oled.printf("RMS:  %.0f\n", rms);
+            oled.setCursor(8, 34);
+            oled.printf("Peak: %.0f\n", max_val);
+            oled.drawRect(8, 48, 112, 12, SSD1306_WHITE);
+            int fill_w = (int)((rms / 4000.0f) * 108.0f);
+            if (fill_w > 108) fill_w = 108;
+            oled.fillRect(10, 50, fill_w, 8, SSD1306_WHITE);
+            oled.display();
         }
         delay(80);
     }
 
+    s_last_infer_frame_id = 0;
     Serial.println("  -------------------------------------------------------------");
     Serial.println("[PASS] INMP441 Microphone Test Completed.");
     oledShowListening();
 }
 
 // ==============================================================================
-// 9. INSTANT STREAMING NEURAL INFERENCE (SLIDING WINDOW)
+// 9. INSTANT STREAMING NEURAL INFERENCE (SLIDING INCREMENTAL WINDOW)
 // ==============================================================================
 bool runStreamingInference() {
     uint32_t t_start = micros();
 
-    // 1. Extract seamless chronological 1.0 second window from circular ring buffer
-    copyLatest1SecondAudio(inference_audio_window);
+    // 1. Capture atomic chronological 1.0 second window + current frame sequence ID
+    uint32_t snap_frame = copyLatest1SecondAudio(inference_audio_window);
+    int delta_frames = (s_last_infer_frame_id == 0) ? 49 : (int)(snap_frame - s_last_infer_frame_id);
+    if (delta_frames < 0 || delta_frames > 49) delta_frames = 49;
 
-    // 2. Run W76 Neural Forward Pass (Mel Spectrogram + CMN + 4-block ConvNet)
+    // 2. Run Incremental Mel + Dual-Core HWC W76 Neural Forward Pass
     float confidence = 0.0f;
     float logits[12];
-    int best_cls = w76_predict_audio(inference_audio_window, &confidence, logits);
+    int best_cls = w76_predict_audio_streaming(inference_audio_window, delta_frames, &confidence, logits);
+    s_last_infer_frame_id = snap_frame;
     uint32_t latency_us = micros() - t_start;
 
-    // Class label
     const char* detected_label = KWS_CLASS_LABELS[best_cls];
+    Serial.printf("[INFER] Top: %-8s (%.1f%%) | Latency: %.2f ms (new=%df)\n",
+                  detected_label, confidence * 100.0f, latency_us / 1000.0f, delta_frames);
 
-    // Debug log on Serial
-    Serial.printf("[INFER] Top: %-8s (%.1f%%) | Latency: %.2f ms\n", 
-                  detected_label, confidence * 100.0f, latency_us / 1000.0f);
-
-    // Check if detected word is an actionable keyword (classes 2..11: YES, NO, UP, DOWN, LEFT, RIGHT, ON, OFF, STOP, GO)
-    // Ignore SILENCE (class 0) and UNKNOWN (class 1)
     unsigned long now = millis();
     if (best_cls >= 2 && confidence >= DETECTION_THRESHOLD && (now - last_trigger_time > DEBOUNCE_COOLDOWN_MS)) {
         last_trigger_time = now;
@@ -492,11 +673,13 @@ void setup() {
     Serial.begin(115200);
     delay(400);
 
+    s_main_loop_task = xTaskGetCurrentTaskHandle();
+
     Serial.println("\n========================================================");
     Serial.println("  ESP32 Autonomous Real-Time Keyword Spotting System");
     Serial.printf("  Model Architecture   : %s (12 Classes)\n", KWS_MODEL_NAME);
     Serial.printf("  Parameters Flash     : 156.5 KB (%d parameters)\n", KWS_TOTAL_PARAMETERS);
-    Serial.printf("  Target Audio Sample  : %d Hz (16-bit Mono, 1.0s window)\n", KWS_SAMPLE_RATE);
+    Serial.printf("  Target Audio Sample  : %d Hz (Dual-Core + ESP-DSP)\n", KWS_SAMPLE_RATE);
     Serial.println("--------------------------------------------------------");
     Serial.printf("  INMP441 Pinout       : SCK=GPIO26, WS=GPIO25, SD=GPIO33, L/R=GND\n");
     Serial.printf("  SSD1306 OLED Pinout  : SDA=GPIO21, SCL=GPIO22, VCC=3.3V\n");
@@ -513,22 +696,23 @@ void setup() {
         digitalWrite(PIN_STATUS_LED, LOW);  delay(80);
     }
 
-    // 1. Initialize Neural Inference Engine (Heap Arena Allocation)
+    // 1. Initialize Dual-Core Neural Inference Engine & DRAM Tables
     if (!w76_init_engine()) {
         Serial.println("[ERROR] Failed to allocate W76 engine heap memory!");
         oledShowError("W76 HEAP", "Malloc failed");
     } else {
-        Serial.println("[OK] W76 Neural Engine Initialized (102 KB Heap Arena Allocated)");
+        Serial.printf("[OK] W76 Dual-Core + ESP-DSP Engine Initialized (Free Heap: %u KB)\n",
+                      ESP.getFreeHeap() / 1024);
     }
 
     // 2. Initialize OLED Display
     bool oled_ok = setupOLED();
     if (oled_ok) {
         oledShowBoot();
-        delay(1000);
+        delay(600);
     }
 
-    // 3. Initialize INMP441 Microphone
+    // 3. Initialize INMP441 Microphone + Core 0 Capture Task
     bool mic_ok = setupI2SMicrophone();
     if (!mic_ok) {
         Serial.println("[ERROR] Failed to start microphone. Please verify wiring!");
@@ -536,7 +720,6 @@ void setup() {
         oledShowListening();
     }
 
-    // Print command menu
     Serial.print("\n[READY] Listening for voice commands: ");
     for (int i = 2; i < KWS_NUM_CLASSES; i++) {
         Serial.printf("%s%s", KWS_CLASS_LABELS[i], (i == KWS_NUM_CLASSES - 1) ? "\n" : ", ");
@@ -544,112 +727,47 @@ void setup() {
     Serial.println("\n[INTERACTIVE TEST COMMANDS]");
     Serial.println("  Type '1' or 'oled'  -> Run OLED Hardware Test");
     Serial.println("  Type '2' or 'mic'   -> Run INMP441 Microphone VU Meter Test");
-    Serial.println("  Type '3' or 'bench' -> Run W76 Physical Inference Benchmark");
+    Serial.println("  Type '3' or 'bench' -> Run W76 Dual-Core Inference Benchmark");
     Serial.println("  Type 'go', 'stop', 'left', 'right', 'yes', 'no' -> Test Action Handler\n");
 }
 
 // ==============================================================================
-// 11. ARDUINO MAIN LOOP (SLIDING STREAMING PIPELINE)
+// 11. ARDUINO MAIN LOOP (EVENT-DRIVEN CORE-1 INFERENCE + NON-BLOCKING UI)
 // ==============================================================================
-static float latest_chunk_rms = 0.0f;
 static unsigned long last_oled_update_time = 0;
 
 void loop() {
-    // 1. Audio Ingestion via DMA with High-Pass DC Filter
-    size_t bytes_read = 0;
-    esp_err_t res = i2s_read(I2S_PORT, dma_read_buffer, sizeof(dma_read_buffer), &bytes_read, 10 / portTICK_PERIOD_MS);
+    // Wait up to 20ms for immediate wakeup from Core-0 VAD when 60ms hop completes
+    ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(20));
 
-    if (res == ESP_OK && bytes_read > 0) {
-        int samples_read = bytes_read / sizeof(int32_t);
-
-        // Slide into continuous rolling circular ring buffer
-        float chunk_sum_sq = 0.0f;
-        for (int i = 0; i < samples_read; i++) {
-            float raw_val = (float)(dma_read_buffer[i] >> 14);
-            // IIR high-pass filter: removes hardware DC bias (+1000..+3000 counts)
-            float clean_val = raw_val - dc_filter_prev_in + 0.995f * dc_filter_prev_out;
-            dc_filter_prev_in = raw_val;
-            dc_filter_prev_out = clean_val;
-
-            // Store in circular 16-bit PCM ring buffer
-            int16_t s16 = (int16_t)fmaxf(-32768.0f, fminf(32767.0f, clean_val));
-            audio_ring_buffer[ring_buffer_write_idx] = s16;
-            ring_buffer_write_idx = (ring_buffer_write_idx + 1) % RING_BUFFER_SAMPLES;
-
-            chunk_sum_sq += clean_val * clean_val;
-        }
-
-        // 2. Real-Time Energy Tracking (RMS over 16 ms chunk)
-        float chunk_rms = sqrtf(chunk_sum_sq / (float)samples_read);
-        latest_chunk_rms = chunk_rms;
-
-        // Dynamic background noise tracking (slow EMA update when quiet)
-        if (chunk_rms < ambient_noise_floor * 1.3f) {
-            ambient_noise_floor = ambient_noise_floor * 0.98f + chunk_rms * 0.02f;
-        }
-        ambient_noise_floor = fmaxf(10.0f, fminf(80.0f, ambient_noise_floor));
-
-        // Adaptive speech trigger threshold (sensitive: 1.8x room noise, minimum floor of 42.0)
-        float speech_threshold = fmaxf(42.0f, ambient_noise_floor * 1.8f);
-
-        // 3. Streaming Voice Activity & Sliding Hop Trigger with Trailing Hangover
-        bool is_speech = (chunk_rms >= speech_threshold);
-
-        if (is_speech) {
-            voice_consecutive_chunks++;
-            silence_consecutive_chunks = 0;
-            speech_samples_accumulated += samples_read;
-
-            // Trigger sliding neural inference every ~150 ms of active speech
-            if (speech_samples_accumulated >= INFERENCE_HOP_SAMPLES) {
-                speech_samples_accumulated = 0;
-
-                // Run instant forward inference on the latest 1.0s window
-                bool triggered = runStreamingInference();
-                if (triggered) {
-                    voice_consecutive_chunks = 0;
-                    silence_consecutive_chunks = HANGOVER_CHUNKS + 1; // Cooldown
-                }
-            }
-        } 
-        else {
-            silence_consecutive_chunks++;
-
-            // If speech was recently active, keep sliding through trailing hangover (~288 ms)
-            // This rolls the spoken word directly into the optimal acoustic center of the 1.0s buffer
-            if (voice_consecutive_chunks >= 2 && silence_consecutive_chunks <= HANGOVER_CHUNKS) {
-                speech_samples_accumulated += samples_read;
-                if (speech_samples_accumulated >= INFERENCE_HOP_SAMPLES) {
-                    speech_samples_accumulated = 0;
-                    bool triggered = runStreamingInference();
-                    if (triggered) {
-                        voice_consecutive_chunks = 0;
-                        silence_consecutive_chunks = HANGOVER_CHUNKS + 1;
-                    }
-                }
-            } 
-            else if (silence_consecutive_chunks > HANGOVER_CHUNKS) {
-                // Fully idle in silence: reset counters, bypass all neural inference (0.1% CPU)
-                voice_consecutive_chunks = 0;
-                speech_samples_accumulated = 0;
-            }
+    // 1. Run low-latency sliding inference immediately when signaled
+    if (g_infer_pending) {
+        g_infer_pending = false;
+        bool triggered = runStreamingInference();
+        if (triggered) {
+            voice_consecutive_chunks = 0;
+            silence_consecutive_chunks = HANGOVER_CHUNKS + 1;
+            speech_samples_accumulated = 0;
         }
     }
 
-    // 4. OLED Live VU Meter & Auto-Revert Timer
+    // 2. Advance non-blocking LED blink state
+    updateNonBlockingLED();
+
+    // 3. OLED Live VU Meter & Auto-Revert Timer (never delays pending inference)
     if (showing_detection_on_oled) {
         if (millis() - detection_display_start > OLED_DISPLAY_HOLD_MS) {
             showing_detection_on_oled = false;
         }
-    } else {
-        if (millis() - last_oled_update_time > 80) { // 12 FPS smooth VU meter on OLED
+    } else if (!g_infer_pending) {
+        if (millis() - last_oled_update_time > 100) {
             last_oled_update_time = millis();
             bool is_voice = (voice_consecutive_chunks > 0);
-            oledShowListening(latest_chunk_rms, is_voice);
+            oledShowListening(g_latest_chunk_rms, is_voice);
         }
     }
 
-    // 5. Interactive Serial Companion (Test Triggering & Manual Injections)
+    // 4. Interactive Serial Companion
     if (Serial.available() > 0) {
         String input = Serial.readStringUntil('\n');
         input.trim();
@@ -674,7 +792,7 @@ void loop() {
             bool matched = false;
             for (int c = 0; c < KWS_NUM_CLASSES; c++) {
                 if (input.equalsIgnoreCase(KWS_CLASS_LABELS[c])) {
-                    onKeywordDetected(KWS_CLASS_LABELS[c], 0.95f, 3510);
+                    onKeywordDetected(KWS_CLASS_LABELS[c], 0.95f, 12000);
                     matched = true;
                     break;
                 }
